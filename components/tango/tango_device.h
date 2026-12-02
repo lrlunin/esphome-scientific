@@ -33,6 +33,7 @@ enum TangoDataType : int32_t {
   DEV_USHORT = 6,
   DEV_ULONG = 7,
   DEV_STRING = 8,
+  DEVVAR_STRING_ARRAY = 16,  // Command output only.
   DEV_STATE = 19,
   CONST_DEV_STRING = 20,
   DEV_UCHAR = 22,
@@ -108,7 +109,8 @@ struct NamedDevError {
 
 /// A scalar Tango value. Storage depends on `type`:
 /// DEV_BOOLEAN -> b; DEV_SHORT/LONG/LONG64/ENUM -> i; DEV_UCHAR/USHORT/ULONG/ULONG64 -> u;
-/// DEV_FLOAT/DOUBLE -> d; DEV_STRING -> s; DEV_STATE -> u (DevState value); DEV_VOID -> nothing.
+/// DEV_FLOAT/DOUBLE -> d; DEV_STRING -> s; DEV_STATE -> u (DevState value); DEVVAR_STRING_ARRAY -> strings;
+/// DEV_VOID -> nothing.
 struct TangoValue {
   int32_t type{DEV_VOID};
   bool b{false};
@@ -116,6 +118,7 @@ struct TangoValue {
   uint64_t u{0};
   double d{0.0};
   std::string s;
+  std::vector<std::string> strings;
 
   static TangoValue make_void() { return TangoValue(); }
   static TangoValue make_bool(bool v);
@@ -124,6 +127,7 @@ struct TangoValue {
   static TangoValue make_float(int32_t type, double v);   // DEV_FLOAT, DEV_DOUBLE
   static TangoValue make_string(const std::string &v);
   static TangoValue make_state(DevState v);
+  static TangoValue make_string_array(std::vector<std::string> v);
 
   bool is_numeric() const;
   bool to_double(double &out) const;
@@ -214,7 +218,9 @@ class TangoDevice final {
   void handle_locate(const GiopRequest &req, std::vector<uint8_t> &tx);
 
   /// Stringified IOR ("IOR:...") of this device, reachable at host:port.
-  std::string build_ior(const std::string &host, uint16_t port) const;
+  std::string build_ior(const std::string &host, uint16_t port) const { return build_ior_for(this->name_, host, port); }
+  /// Stringified IOR of the device `name` served at host:port (does not touch any device: thread safe).
+  static std::string build_ior_for(const std::string &name, const std::string &host, uint16_t port);
 
  protected:
   enum class OpResult { OK, DEV_FAILED, MULTI_DEV_FAILED, BAD_OPERATION, MARSHAL, NO_IMPLEMENT };
@@ -287,11 +293,26 @@ class TangoDevice final {
   GiopReplyBuilder reply_;
 };
 
+// ---- Any marshalling shared with the Tango database client ---- //
+/// Write an Any holding a DevString.
+void write_any_string(CdrWriter &w, const std::string &value);
+/// Write an Any holding a DevVarStringArray.
+void write_any_string_array(CdrWriter &w, const std::vector<std::string> &values);
+/// Read an Any holding nothing, a DevString or a DevVarStringArray. Returns false for anything else.
+bool read_any_strings(CdrReader &r, std::vector<std::string> &out);
+/// Read a Tango::DevErrorList.
+bool read_errors(CdrReader &r, DevErrorList &out);
+
+/// The devices served on one port; requests are routed by object key.
+using DeviceList = std::vector<TangoDevice *>;
+
 /// One client connection: splits the TCP byte stream into GIOP messages,
-/// reassembles fragments and dispatches requests to the device.
+/// reassembles fragments and dispatches requests to the device they address.
 class GiopConnection final {
  public:
-  GiopConnection(TangoDevice *device, size_t max_message_size) : device_(device), max_message_(max_message_size) {}
+  /// `devices` must outlive the connection. It may change between calls to feed().
+  GiopConnection(const DeviceList *devices, size_t max_message_size)
+      : devices_(devices), max_message_(max_message_size) {}
 
   void set_peer(const std::string &peer) { this->peer_ = peer; }
   const std::string &peer() const { return this->peer_; }
@@ -307,8 +328,11 @@ class GiopConnection final {
  protected:
   bool process_(const GiopHeader &h, const uint8_t *msg, size_t len, std::vector<uint8_t> &tx);
   bool process_request_(const GiopHeader &h, const uint8_t *msg, size_t len, std::vector<uint8_t> &tx);
+  /// The device a request addresses, or any device (which then answers OBJECT_NOT_EXIST /
+  /// NEEDS_ADDRESSING_MODE), or nullptr when nothing is served.
+  TangoDevice *route_(const GiopRequest &req) const;
 
-  TangoDevice *device_;
+  const DeviceList *devices_;
   size_t max_message_;
   std::string peer_;
   std::vector<uint8_t> rx_;

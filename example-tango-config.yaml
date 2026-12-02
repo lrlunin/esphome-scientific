@@ -1,0 +1,74 @@
+esphome:
+  name: scd30-tango
+
+esp32:
+  variant: esp32c6
+  framework:
+    type: esp-idf
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+logger: null
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components:
+      - tango
+
+i2c:
+  - id: i2c_1
+    scl: 7
+    sda: 6
+
+sensor:
+  - platform: internal_temperature
+    id: chip_temperature
+    update_interval: 1s
+  - platform: wifi_signal
+    id: rssi
+    update_interval: 1s
+  - platform: scd30
+    id: sensor_scd30_1
+    i2c_id: i2c_1
+    automatic_self_calibration: false
+    update_interval: 120s
+    co2:
+      name: CO2
+      id: co2
+    humidity:
+      name: Humidity
+      id: humidity
+    temperature:
+      name: Temperature
+      id: temperature
+
+text_sensor:
+  - platform: version
+    id: firmware
+
+tango:
+  id: tango_server
+  device_class: ESPHome
+  server_instance: scd30_10
+  database: 192.168.1.1
+  port: 10000
+  sensors:
+    - id: co2
+      name: CO2
+      description: CO2 concentration in ppm
+    - id: humidity
+      name: Humidity
+      description: Relative humidity in %
+    - id: temperature
+      name: Temperature
+      description: Temperature in °C
+    - id: chip_temperature
+      name: ChipTemperature
+      description: ESP32 internal temperature in °C
+    - id: rssi
+      name: WifiSignal
+      description: WiFi signal strength in dBm

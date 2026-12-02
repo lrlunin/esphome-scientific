@@ -4,3 +4,7 @@ wifi:
 
 packages:
   tango: !include common.yaml
+
+# Registers test/tango/1 in the Tango database itself.
+tango:
+  database: 192.168.1.10:10000

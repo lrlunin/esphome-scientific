@@ -11,6 +11,11 @@
 #include "esphome/core/version.h"
 #include "esphome/components/network/util.h"
 
+#ifdef USE_TANGO_DATABASE
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#endif
+
 // ESPHome releases before 2026.10.0 do not provide the macro.
 #ifndef ESPHOME_LOG_TAG
 #define ESPHOME_LOG_TAG(name, tag) static const char *const name = tag
@@ -25,6 +30,14 @@ static constexpr const char *COMPONENT_VERSION = "1.0.0";
 static constexpr size_t TX_BACKLOG_FACTOR = 4;
 // How often the IOR is checked against the current IP address.
 static constexpr uint32_t IOR_CHECK_INTERVAL_MS = 5000;
+// Tango class of admin devices.
+static constexpr const char *ADMIN_CLASS = "DServer";
+#ifdef USE_TANGO_DATABASE
+// The registration task: blocking socket calls, small buffers, no logging.
+static constexpr uint32_t DB_TASK_STACK_SIZE = 8192;
+static constexpr UBaseType_t DB_TASK_PRIORITY = tskIDLE_PRIORITY + 1;
+static constexpr uint32_t DB_TIMEOUT_MS = 5000;
+#endif
 
 static std::string format_number(float v) {
   char buf[24];
@@ -47,6 +60,8 @@ void TangoServer::setup() {
   this->device_.set_server_host(App.get_name().str());
   this->device_.add_version_info("ESPHome", ESPHOME_VERSION);
   this->device_.add_version_info("esphome-tango", COMPONENT_VERSION);
+  this->setup_admin_device_();
+  this->refresh_identity_();
 
   this->listen_socket_ = socket::socket_ip_loop_monitored(SOCK_STREAM, 0);
   if (this->listen_socket_ == nullptr) {
@@ -84,19 +99,140 @@ void TangoServer::setup() {
 }
 
 void TangoServer::dump_config() {
+  const std::string &name = this->device_.get_name();
   ESP_LOGCONFIG(TAG,
                 "Tango device server:\n"
                 "  Device: %s\n"
+                "  Class: %s\n"
+                "  Admin device: %s\n"
                 "  Port: %u\n"
                 "  Max clients: %u\n"
                 "  Max message size: %u\n"
                 "  Idle timeout: %u ms",
-                this->device_.get_name().c_str(), this->port_, this->max_clients_,
+                name.empty() ? "(not defined in the database yet)" : name.c_str(), this->class_name_.c_str(),
+                this->admin_.get_name().c_str(), this->port_, this->max_clients_,
                 static_cast<unsigned>(this->max_message_size_), static_cast<unsigned>(this->idle_timeout_ms_));
-  if (!this->ior_host_.empty()) {
-    ESP_LOGCONFIG(TAG, "  Client URL: tango://%s:%u/%s#dbase=no", this->ior_host_.c_str(), this->port_,
-                  this->device_.get_name().c_str());
+#ifdef USE_TANGO_DATABASE
+  ESP_LOGCONFIG(TAG, "  Database: %s:%u (%s)", this->db_host_.c_str(), this->db_port_,
+                this->db_exported_ ? "exported" : "not exported");
+#endif
+  if (!this->ior_.empty()) {
+    ESP_LOGCONFIG(TAG, "  Client URL: tango://%s:%u/%s#dbase=no", this->ior_host_.c_str(), this->port_, name.c_str());
     ESP_LOGCONFIG(TAG, "  IOR: %s", this->ior_.c_str());
+  }
+}
+
+// ======================================================================== //
+//                               Admin device                               //
+// ======================================================================== //
+
+static void add_dev_error(DevErrorList &err, const char *reason, const std::string &desc, const char *origin) {
+  DevError e;
+  e.reason = reason;
+  e.desc = desc;
+  e.origin = origin;
+  err.push_back(std::move(e));
+}
+
+void TangoServer::setup_admin_device_() {
+  // The admin device dserver/<server id> is what Jive's server wizard and tango_admin
+  // talk to. Only the commands needed to define the server are implemented.
+  TangoDevice &adm = this->admin_;
+  adm.set_name("dserver/" + this->server_id_);
+  adm.set_class_name(ADMIN_CLASS);
+  adm.set_server_id(this->server_id_);
+  adm.set_server_host(App.get_name().str());
+  adm.set_description("Admin device of the " + this->server_id_ + " device server");
+  adm.add_version_info("ESPHome", ESPHOME_VERSION);
+  adm.add_version_info("esphome-tango", COMPONENT_VERSION);
+
+  // Every class the server can create devices of: what the wizard offers.
+  TangoCommand query_class;
+  query_class.name = "QueryClass";
+  query_class.out_type = DEVVAR_STRING_ARRAY;
+  query_class.out_desc = "Device server class(es) list";
+  query_class.handler = [this](const TangoValue &, TangoValue &out, DevErrorList &) {
+    out = TangoValue::make_string_array({this->class_name_});
+  };
+  adm.add_command(query_class);
+
+  // "<class>::<device>" of every device served.
+  TangoCommand query_device;
+  query_device.name = "QueryDevice";
+  query_device.out_type = DEVVAR_STRING_ARRAY;
+  query_device.out_desc = "Device server device(s) list";
+  query_device.handler = [this](const TangoValue &, TangoValue &out, DevErrorList &) {
+    std::vector<std::string> list;
+    if (!this->device_.get_name().empty())
+      list.push_back(this->class_name_ + "::" + this->device_.get_name());
+    out = TangoValue::make_string_array(std::move(list));
+  };
+  adm.add_command(query_device);
+
+  // The wizard asks for the class and device properties as [name, description, default] triples.
+  // Everything is configured in YAML, so there are none.
+  for (const char *cmd_name : {"QueryWizardClassProperty", "QueryWizardDevProperty"}) {
+    TangoCommand wizard;
+    wizard.name = cmd_name;
+    wizard.in_type = DEV_STRING;
+    wizard.in_desc = "Class name";
+    wizard.out_type = DEVVAR_STRING_ARRAY;
+    wizard.out_desc = "Property names, descriptions and default values";
+    wizard.handler = [this](const TangoValue &in, TangoValue &out, DevErrorList &err) {
+      if (!str_equals_case_insensitive(in.s, this->class_name_)) {
+        add_dev_error(err, "API_ClassNotFound", "Class " + in.s + " not found in this device server",
+                      "DServer::query_wizard_property");
+        return;
+      }
+      out = TangoValue::make_string_array({});
+    };
+    adm.add_command(wizard);
+  }
+
+  // Re-read the database: picks up a device just defined (the end of Jive's wizard).
+  TangoCommand restart_server;
+  restart_server.name = "RestartServer";
+  restart_server.handler = [this](const TangoValue &, TangoValue &, DevErrorList &) {
+#ifdef USE_TANGO_DATABASE
+    this->request_database_sync();
+#endif
+  };
+  adm.add_command(restart_server);
+
+  TangoCommand dev_restart;
+  dev_restart.name = "DevRestart";
+  dev_restart.in_type = DEV_STRING;
+  dev_restart.in_desc = "Device name";
+  dev_restart.handler = [this](const TangoValue &in, TangoValue &, DevErrorList &err) {
+    if (this->device_.get_name().empty() || !str_equals_case_insensitive(in.s, this->device_.get_name())) {
+      add_dev_error(err, "API_DeviceNotFound", "Device " + in.s + " not found in this device server",
+                    "DServer::dev_restart");
+      return;
+    }
+#ifdef USE_TANGO_DATABASE
+    this->request_database_sync();
+#endif
+  };
+  adm.add_command(dev_restart);
+}
+
+void TangoServer::refresh_identity_() {
+  this->served_.clear();
+  const bool named = !this->device_.get_name().empty();
+  if (named)
+    this->served_.push_back(&this->device_);
+  this->served_.push_back(&this->admin_);
+
+  std::string ior;
+  if (named && !this->ior_host_.empty())
+    ior = this->device_.build_ior(this->ior_host_, this->port_);
+  if (ior == this->ior_)
+    return;
+  this->ior_ = std::move(ior);
+  if (!this->ior_.empty()) {
+    ESP_LOGI(TAG, "Serving tango://%s:%u/%s#dbase=no", this->ior_host_.c_str(), this->port_,
+             this->device_.get_name().c_str());
+    ESP_LOGI(TAG, "IOR: %s", this->ior_.c_str());
   }
 }
 
@@ -311,10 +447,14 @@ void TangoServer::loop() {
     }
   }
 
-  if (this->ior_.empty() || now - this->last_ior_check_ >= IOR_CHECK_INTERVAL_MS) {
+  if (this->ior_host_.empty() || now - this->last_ior_check_ >= IOR_CHECK_INTERVAL_MS) {
     this->last_ior_check_ = now;
     this->update_ior_();
   }
+
+#ifdef USE_TANGO_DATABASE
+  this->loop_database_(now);
+#endif
 }
 
 void TangoServer::accept_clients_() {
@@ -364,7 +504,7 @@ void TangoServer::accept_clients_() {
 
     auto client = std::make_unique<Client>();
     client->sock = std::move(sock);
-    client->conn = std::make_unique<GiopConnection>(&this->device_, this->max_message_size_);
+    client->conn = std::make_unique<GiopConnection>(&this->served_, this->max_message_size_);
     client->conn->set_peer(peer);
     client->last_activity = App.get_loop_component_start_time();
     ESP_LOGD(TAG, "Client %s connected", peer);
@@ -467,10 +607,132 @@ void TangoServer::update_ior_() {
   if (host.empty() || this->ior_host_ == host)
     return;
   this->ior_host_ = host;
-  this->ior_ = this->device_.build_ior(this->ior_host_, this->port_);
-  ESP_LOGI(TAG, "Serving tango://%s:%u/%s#dbase=no", this->ior_host_.c_str(), this->port_,
-           this->device_.get_name().c_str());
-  ESP_LOGI(TAG, "IOR: %s", this->ior_.c_str());
+  this->refresh_identity_();
+#ifdef USE_TANGO_DATABASE
+  // The exported IORs carry the address: export again.
+  this->request_database_sync();
+#endif
 }
+
+// ======================================================================== //
+//                             Tango database                               //
+// ======================================================================== //
+
+#ifdef USE_TANGO_DATABASE
+
+void TangoServer::request_database_sync() {
+  this->db_pending_ = true;
+  this->db_next_attempt_ = millis();
+  if (this->db_running_)
+    this->db_rerun_ = true;
+}
+
+void TangoServer::loop_database_(uint32_t now) {
+  if (this->db_running_) {
+    if (this->db_done_.load(std::memory_order_acquire)) {
+      this->db_running_ = false;
+      this->apply_database_job_(now);
+    }
+    return;
+  }
+  // The IORs need the address, so nothing is exported before the network is up.
+  if (!this->db_pending_ || this->ior_host_.empty() || static_cast<int32_t>(now - this->db_next_attempt_) < 0)
+    return;
+  if (!this->start_database_job_())
+    this->db_next_attempt_ = now + this->db_retry_interval_ms_;
+}
+
+bool TangoServer::start_database_job_() {
+  if (this->db_job_ == nullptr)
+    this->db_job_ = std::make_unique<DatabaseJob>();
+  DatabaseJob &job = *this->db_job_;
+  job.db_host = this->db_host_;
+  job.db_port = this->db_port_;
+  job.timeout_ms = DB_TIMEOUT_MS;
+  job.server_id = this->server_id_;
+  job.class_name = this->class_name_;
+  job.wanted_device = this->configured_device_;
+  job.export_host = App.get_name().str();
+  job.ior_host = this->ior_host_;
+  job.ior_port = this->port_;
+
+  this->db_done_.store(false, std::memory_order_relaxed);
+  this->db_rerun_ = false;
+  if (xTaskCreate(TangoServer::database_task_, "tango_db", DB_TASK_STACK_SIZE, this, DB_TASK_PRIORITY, nullptr) !=
+      pdPASS) {
+    ESP_LOGW(TAG, "Could not start the database task");
+    return false;
+  }
+  this->db_running_ = true;
+  return true;
+}
+
+void TangoServer::database_task_(void *arg) {
+  auto *self = static_cast<TangoServer *>(arg);
+  run_database_job(*self->db_job_);
+  self->db_done_.store(true, std::memory_order_release);
+  vTaskDelete(nullptr);
+}
+
+void TangoServer::apply_database_job_(uint32_t now) {
+  DatabaseJob &job = *this->db_job_;
+  for (const auto &msg : job.messages)
+    ESP_LOGI(TAG, "%s", msg.c_str());
+
+  const DbStatus previous = this->db_status_;
+  DbStatus status;
+  if (!job.ok) {
+    status = DbStatus::ERROR;
+    if (previous != DbStatus::ERROR || job.error != this->db_last_error_) {
+      ESP_LOGW(TAG, "Tango database %s:%u: %s (retrying every %us)", this->db_host_.c_str(), this->db_port_,
+               job.error.c_str(), static_cast<unsigned>(this->db_retry_interval_ms_ / 1000));
+    }
+    this->db_last_error_ = job.error;
+  } else if (!job.server_defined) {
+    status = DbStatus::SERVER_UNDEFINED;
+    if (previous != status) {
+      // server_id_ is "<class>/<instance>": what Jive's wizard asks for.
+      const size_t slash = this->server_id_.find('/');
+      ESP_LOGW(TAG,
+               "Server %s is not defined in the Tango database %s:%u. Define it with Jive (Tools > Server Wizard, "
+               "server name '%s', instance '%s') or with 'tango_admin --add-server %s %s <domain/family/member>'",
+               this->server_id_.c_str(), this->db_host_.c_str(), this->db_port_,
+               this->server_id_.substr(0, slash).c_str(), this->server_id_.substr(slash + 1).c_str(),
+               this->server_id_.c_str(), this->class_name_.c_str());
+    }
+  } else if (job.device.empty()) {
+    status = DbStatus::NO_DEVICE;
+    if (previous != status) {
+      ESP_LOGI(TAG,
+               "Exported %s. No device of class %s is defined yet: create one in the wizard (or with tango_admin) "
+               "and restart the server",
+               this->admin_.get_name().c_str(), this->class_name_.c_str());
+    }
+    if (!this->device_.get_name().empty()) {
+      ESP_LOGW(TAG, "Device %s is no longer defined in the database, it is not served any more",
+               this->device_.get_name().c_str());
+      this->device_.set_name("");
+      this->refresh_identity_();
+    }
+  } else {
+    status = DbStatus::EXPORTED;
+    if (!str_equals_case_insensitive(this->device_.get_name(), job.device)) {
+      this->device_.set_name(job.device);
+      this->refresh_identity_();
+    }
+    ESP_LOGI(TAG, "Exported %s and %s to the Tango database %s:%u", this->device_.get_name().c_str(),
+             this->admin_.get_name().c_str(), this->db_host_.c_str(), this->db_port_);
+  }
+  this->db_status_ = status;
+  this->db_exported_ = status == DbStatus::EXPORTED;
+
+  // Keep polling until the device is exported: the wizard may be run at any time.
+  const bool done = status == DbStatus::EXPORTED && !this->db_rerun_;
+  this->db_pending_ = !done;
+  this->db_next_attempt_ = this->db_rerun_ ? now : now + this->db_retry_interval_ms_;
+  this->db_rerun_ = false;
+}
+
+#endif  // USE_TANGO_DATABASE
 
 }  // namespace esphome::tango

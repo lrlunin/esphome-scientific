@@ -36,7 +36,8 @@ first `config` then `compile`, for every target in this matrix:
 | `tango`    |     ✓     |     ✓     |      ✓       |      ✓       |      ✓      |     ✓      |  ✓   |
 
 The test configurations live in [`tests/components/`](tests/components). These are compile tests: they do
-not exercise the protocols.
+not exercise the protocols. The `tango` esp32-idf and esp32-ard tests also build the Tango database registration
+(with a configured device and with the device taken from the database, respectively).
 
 ---
 
@@ -170,12 +171,16 @@ Lambda API of a PV: `set_value(double)` (NaN marks it undefined), `set_string_va
 
 ## `tango` – Tango Controls device server
 
-The node serves **one** Tango device whose attributes and commands are ESPHome entities. Clients reach it
-directly, without a Tango database:
+The node serves **one** Tango device whose attributes and commands are ESPHome entities, plus the admin device
+of its server. Clients reach it directly, without a Tango database:
 
 ```text
 tango://<esp-ip>:10000/esphome/lab/1#dbase=no
 ```
+
+or, on ESP32 with a [`database`](#tango-database-esp32), by name through the Tango database like any other
+device server. Its device can then be defined with Jive's server wizard. The component does not need ESPHome's
+native API: a node that only speaks Tango can leave `api:` out.
 
 ```yaml
 tango:
@@ -216,7 +221,8 @@ dev.Restart()
 
 | Option             | Default                              | Description |
 | ------------------ | ------------------------------------ | ----------- |
-| `device`           | **required**                         | Device name `domain/family/member`. |
+| `device`           | **required** without `database`      | Device name `domain/family/member`. With a `database`: the node adds it to the database if missing; without it, the device is the one the database defines for the server. |
+| `database`         | –                                    | ESP32 only. The Tango database to register in: a `TANGO_HOST` string (`host` or `host:port`) or a mapping with `host`, `port` (default `10000`) and `retry_interval` (default `10s`). See [Tango database](#tango-database-esp32). |
 | `port`             | `10000`                              | TCP port. |
 | `device_class`     | `ESPHome`                            | Tango class name (also the server executable name). |
 | `server_instance`  | the `esphome: name`                  | Server instance. The server id is `<device_class>/<server_instance>`. |
@@ -241,48 +247,76 @@ The built-in `State` and `Status` attributes and the `Init`, `State` and `Status
 versions 1 – 6 are implemented.
 
 Lambda API: `id(tango_server).set_state(tango::DevState::ALARM)`, `set_status("...")`, `get_state()`,
-`get_ior()`. From C++, `add_attribute()` / `add_command()` add attributes and commands of other scalar types.
+`get_ior()`. With a `database`: `is_exported()` and `request_database_sync()` (export again). From C++, `add_attribute()` / `add_command()` add attributes and commands of other scalar types.
 
-### Registering the device in a Tango database
+### Tango database (ESP32)
 
-Through a Tango database, the device is reached by name (`tango://<db-host>:10000/esphome/lab/1`, or
-just `esphome/lab/1` with `TANGO_HOST` set). The ESP does not talk to the database itself. Instead,
-register it once with the IOR the ESP prints at start-up (`[I][tango]: IOR: IOR:0100…`, also shown
-by `dump_config`):
+With a `database`, the node behaves like a cppTango device server. Once the network is up, it looks up its
+server `<device_class>/<server_instance>` in the database with `DbGetDeviceClassList`. It then exports the admin
+device `dserver/<server id>` and the device with `DbExportDevice`. Clients resolve the device by name
+(`esphome/lab/1` with `TANGO_HOST` set) and Jive, Astor and `tango_admin` list it with the other servers.
+
+```yaml
+tango:
+  database: 192.168.1.10:10000   # TANGO_HOST; or {host: ..., port: ..., retry_interval: ...}
+  # device: esphome/lab/1        # optional, see below
+  device_class: ESPHome          # default
+  # server_instance: ...         # default: the esphome: name
+```
+
+**Defining the device with Jive's server wizard** (no `device:` in the YAML):
+
+1. Flash and start the node. Until the server is defined, it logs
+   `Server ESPHome/<instance> is not defined in the Tango database...` and asks the database again every
+   `retry_interval`.
+2. In Jive: *Tools → Server Wizard*. Enter server name `ESPHome` (the `device_class`) and instance
+   `<server_instance>` (by default the `esphome: name`). Jive adds the admin device to the database.
+3. When the wizard asks you to start the server, wait until the node logs `Exported dserver/...` (at most
+   one `retry_interval`), then click *Next*.
+4. Jive asks the admin device for its classes (`QueryClass`). Select `ESPHome` and enter the device name.
+   There are no class or device properties to edit, because everything is configured in YAML.
+5. At the end, answer *Yes* to "reinitialize the server". This sends `RestartServer`, and the node exports
+   the new device right away. If you answer *No*, the node finds the device on its next retry anyway.
+
+`tango_admin --add-server ESPHome/<instance> ESPHome esphome/lab/1` does the same from the command line.
+
+**Self-registration** (`device:` in the YAML): if the database does not list the device for the server, the
+node adds it (`DbAddDevice`, which also creates the server's admin device) and exports it.
+
+Either way the node exports itself again when its IP address changes, because the IOR contains it, and when its
+admin device receives `RestartServer` or `DevRestart`. Errors are logged once and retried every `retry_interval`.
+The calls to the database run in a FreeRTOS task of their own with 5 s timeouts, so a slow or unreachable
+database never blocks ESPHome's loop.
+
+The admin device answers `QueryClass`, `QueryDevice`, `QueryWizardClassProperty`,
+`QueryWizardDevProperty`, `RestartServer`, `DevRestart`, `Init`, `State` and `Status`, which is what Jive's
+server wizard uses.
+
+Without a `database` (or on other platforms), the device can still be exported by hand with the IOR the node
+logs at start-up (`[I][tango]: IOR: IOR:0100…`):
 
 ```python
 import tango
 
-DEVICE = "esphome/lab/1"              # tango: device
-SERVER = "ESPHome/tango-lab"          # <device_class>/<server_instance>; the instance defaults to the esphome: name
-IOR = "IOR:010000001700000049444c..."  # copied from the ESP log
-
-db = tango.Database()                 # uses $TANGO_HOST, or tango.Database("db-host", 10000)
-
+db = tango.Database()
 info = tango.DbDevInfo()
-info.name, info._class, info.server = DEVICE, "ESPHome", SERVER
+info.name, info._class, info.server = "esphome/lab/1", "ESPHome", "ESPHome/tango-lab"
 db.add_device(info)
-
 export = tango.DbDevExportInfo()
-export.name, export.ior, export.host, export.version, export.pid = DEVICE, IOR, "tango-lab", "6", 0
+export.name, export.ior, export.host, export.version, export.pid = "esphome/lab/1", "IOR:0100...", "tango-lab", "6", 0
 db.export_device(export)
-
-print(tango.DeviceProxy(DEVICE).state())   # now resolved through the database
 ```
-
-To remove it again, call `db.unexport_device(DEVICE)` and then `db.delete_device(DEVICE)`. The IOR contains
-the ESP's IP address, so give the ESP a fixed address (or a DHCP reservation) and export again if the
-address changes.
 
 ### Limitations
 
-- **One device per node, no admin device.** `adm_name` returns `dserver/<server id>`, but that device is
-  not served. Anything that goes through the admin device fails: polling configuration, `RestartServer`,
-  Astor/Starter, and event subscription.
+- **One device per node, minimal admin device.** The admin device `dserver/<server id>` only implements
+  the commands listed under [Tango database](#tango-database-esp32). Polling configuration, logging targets,
+  `Kill`, Starter control and event subscription fail with `API_CommandNotFound`.
 - **No events.** There are no change, periodic, archive or user events (the server has no ZeroMQ), so
   clients must poll. `subscribe_event` fails.
-- **No database self-registration.** The device has to be exported by hand (see above), or reached with
-  `#dbase=no`.
+- **Database registration is ESP32 only**, with a single database host (no multi-host `TANGO_HOST`). Device
+  and class properties stored in the database are not read. The devices are not unexported when the node
+  shuts down. The exported PID is 0.
 - **Scalar attributes only.** There are no SPECTRUM/IMAGE attributes, no `DevEncoded` writes, no pipes and
   no attribute or command history.
 - **Read-only configuration.** `set_attribute_config` is not supported. Attribute properties come from the
