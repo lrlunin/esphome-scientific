@@ -2,6 +2,9 @@
 
 Protocol references: https://tango-controls.readthedocs.io (tango.idl) and the OMG CORBA
 specification, part 2 (GIOP/IIOP, CDR).
+
+With a `database` (ESP32 only) the node registers and exports itself in a Tango database
+like any device server, so that it can be defined with Jive's server wizard or tango_admin.
 """
 
 import re
@@ -37,14 +40,18 @@ CODEOWNERS = ["@lrlunin"]
 DEPENDENCIES = ["network"]
 DOMAIN = "tango"
 
+CONF_DATABASE = "database"
+CONF_HOST = "host"
 CONF_IDLE_TIMEOUT = "idle_timeout"
 CONF_MAX_CLIENTS = "max_clients"
 CONF_MAX_MESSAGE_SIZE = "max_message_size"
 CONF_NUMBERS = "numbers"
+CONF_RETRY_INTERVAL = "retry_interval"
 CONF_SERVER_INSTANCE = "server_instance"
 CONF_UNIT = "unit"
 
 DEFAULT_PORT = 10000  # The port Tango device servers conventionally listen on.
+DEFAULT_DATABASE_PORT = 10000  # The port of TANGO_HOST when none is given.
 MAX_MEMBER_NAME_LENGTH = 255
 
 tango_ns = cg.esphome_ns.namespace(DOMAIN)
@@ -94,6 +101,50 @@ def validate_server_instance(value):
     if not _SERVER_INSTANCE_RE.match(value):
         raise cv.Invalid("Invalid server instance name")
     return value
+
+
+def _database_from_string(value):
+    """Accept a TANGO_HOST string: "host" or "host:port"."""
+    value = cv.string_strict(value)
+    host, sep, port = value.rpartition(":")
+    if not sep:
+        host, port = value, DEFAULT_DATABASE_PORT
+    if "," in value:
+        raise cv.Invalid("Only one database host is supported")
+    return {CONF_HOST: host, CONF_PORT: port}
+
+
+DATABASE_SCHEMA = cv.Schema(
+    {
+        cv.Required(CONF_HOST): cv.All(cv.string_strict, cv.Length(min=1, max=253)),
+        cv.Optional(CONF_PORT, default=DEFAULT_DATABASE_PORT): cv.port,
+        cv.Optional(
+            CONF_RETRY_INTERVAL, default="10s"
+        ): cv.positive_time_period_milliseconds,
+    }
+)
+
+
+def validate_database(value):
+    if isinstance(value, str):
+        value = _database_from_string(value)
+    return DATABASE_SCHEMA(value)
+
+
+def _validate_database_mode(config):
+    if CONF_DATABASE not in config:
+        if CONF_DEVICE not in config:
+            raise cv.Invalid(
+                f"'{CONF_DEVICE}' is required unless a '{CONF_DATABASE}' is configured "
+                "(the device name then comes from the database)"
+            )
+        return config
+    if not CORE.is_esp32:
+        raise cv.Invalid(
+            "Registering in a Tango database is only supported on ESP32",
+            path=[CONF_DATABASE],
+        )
+    return config
 
 
 def _entry_schema(entity_class, with_unit=False, with_label=True):
@@ -153,6 +204,9 @@ def _consume_sockets(config):
     """Reserve the lwIP sockets of the server: ESPHome sizes the socket pool from these."""
     socket.consume_sockets(config[CONF_MAX_CLIENTS], DOMAIN)(config)
     socket.consume_sockets(1, DOMAIN, socket.SocketType.TCP_LISTEN)(config)
+    if CONF_DATABASE in config:
+        # The connection to the database, opened while registering.
+        socket.consume_sockets(1, f"{DOMAIN}_database")(config)
     return config
 
 
@@ -160,7 +214,8 @@ CONFIG_SCHEMA = cv.All(
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(TangoServer),
-            cv.Required(CONF_DEVICE): validate_device_name,
+            cv.Optional(CONF_DEVICE): validate_device_name,
+            cv.Optional(CONF_DATABASE): validate_database,
             cv.Optional(CONF_PORT, default=DEFAULT_PORT): cv.port,
             cv.Optional(CONF_DEVICE_CLASS, default="ESPHome"): validate_server_instance,
             cv.Optional(CONF_SERVER_INSTANCE): validate_server_instance,
@@ -195,6 +250,7 @@ CONFIG_SCHEMA = cv.All(
         }
     ).extend(cv.COMPONENT_SCHEMA),
     _validate_names,
+    _validate_database_mode,
     _consume_sockets,
 )
 
@@ -205,7 +261,8 @@ async def to_code(config):
 
     instance = config.get(CONF_SERVER_INSTANCE, CORE.name)
     cg.add(var.set_port(config[CONF_PORT]))
-    cg.add(var.set_device_name(config[CONF_DEVICE]))
+    if CONF_DEVICE in config:
+        cg.add(var.set_device_name(config[CONF_DEVICE]))
     cg.add(var.set_device_class(config[CONF_DEVICE_CLASS]))
     # Tango server ids are "<executable>/<instance>"; the admin device is dserver/<server id>.
     cg.add(var.set_server_id(f"{config[CONF_DEVICE_CLASS]}/{instance}"))
@@ -213,6 +270,15 @@ async def to_code(config):
     cg.add(var.set_max_clients(config[CONF_MAX_CLIENTS]))
     cg.add(var.set_max_message_size(config[CONF_MAX_MESSAGE_SIZE]))
     cg.add(var.set_idle_timeout(config[CONF_IDLE_TIMEOUT]))
+    if database := config.get(CONF_DATABASE):
+        cg.add_define("USE_TANGO_DATABASE")
+        cg.add(
+            var.set_database(
+                database[CONF_HOST],
+                database[CONF_PORT],
+                database[CONF_RETRY_INTERVAL],
+            )
+        )
 
     for entry in config[CONF_SENSORS]:
         ent = await cg.get_variable(entry[CONF_ID])

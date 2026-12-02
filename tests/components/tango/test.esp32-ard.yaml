@@ -4,3 +4,11 @@ wifi:
 
 packages:
   tango: !include common.yaml
+
+# The device name comes from the database (Jive's server wizard or tango_admin).
+tango:
+  device: !remove
+  database:
+    host: tango-db.local
+    port: 10000
+    retry_interval: 30s

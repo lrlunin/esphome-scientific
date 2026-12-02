@@ -210,6 +210,8 @@ static int32_t type_from_att(uint32_t att) {
 static const char *type_name(int32_t type) {
   if (type == DEV_VOID)
     return "DevVoid";
+  if (type == DEVVAR_STRING_ARRAY)
+    return "DevVarStringArray";
   const TypeInfo *ti = type_info(type);
   return ti != nullptr ? ti->tango_name : "Unknown";
 }
@@ -282,6 +284,12 @@ TangoValue TangoValue::make_state(DevState v) {
   TangoValue r;
   r.type = DEV_STATE;
   r.u = static_cast<uint32_t>(v);
+  return r;
+}
+TangoValue TangoValue::make_string_array(std::vector<std::string> v) {
+  TangoValue r;
+  r.type = DEVVAR_STRING_ARRAY;
+  r.strings = std::move(v);
   return r;
 }
 
@@ -721,6 +729,45 @@ static void write_string_list(CdrWriter &w, const std::vector<std::string> &list
     w.write_string(s);
 }
 
+void write_any_string(CdrWriter &w, const std::string &value) {
+  write_tc_scalar(w, DEV_STRING);
+  w.write_string(value);
+}
+
+void write_any_string_array(CdrWriter &w, const std::vector<std::string> &values) {
+  write_tc_array(w, DEV_STRING);
+  write_string_list(w, values);
+}
+
+bool read_any_strings(CdrReader &r, std::vector<std::string> &out) {
+  out.clear();
+  TcDesc d;
+  if (!parse_tc(r, d, 0) || (!d.is_void && d.type != DEV_STRING))
+    return false;
+  std::vector<TangoValue> values;
+  read_any_value(r, d, values);
+  if (!r.ok())
+    return false;
+  out.reserve(values.size());
+  for (auto &v : values)
+    out.push_back(std::move(v.s));
+  return true;
+}
+
+bool read_errors(CdrReader &r, DevErrorList &out) {
+  out.clear();
+  uint32_t n = r.read_seq_len(16);
+  for (uint32_t i = 0; i < n && r.ok(); i++) {
+    DevError e;
+    r.read_string(e.reason);
+    e.severity = static_cast<ErrSeverity>(r.read_ulong());
+    r.read_string(e.desc);
+    r.read_string(e.origin);
+    out.push_back(std::move(e));
+  }
+  return r.ok();
+}
+
 /// Read one entry of an attribute value list sent to a write operation: the
 /// Tango::AttributeValue of IDL 1 (`v4` false) or the Tango::AttributeValue_4.
 /// `supported` is false when the data is of a kind this server cannot take.
@@ -861,7 +908,7 @@ bool TangoDevice::add_command(const TangoCommand &cmd) {
     return false;
   if (cmd.in_type != DEV_VOID && (type_info(cmd.in_type) == nullptr || cmd.in_type == CONST_DEV_STRING))
     return false;
-  if (cmd.out_type != DEV_VOID && type_info(cmd.out_type) == nullptr)
+  if (cmd.out_type != DEV_VOID && cmd.out_type != DEVVAR_STRING_ARRAY && type_info(cmd.out_type) == nullptr)
     return false;
   this->commands_.push_back(cmd);
   return true;
@@ -907,7 +954,7 @@ void TangoDevice::for_each_command_(const std::function<void(const TangoCommand 
     fn(c);
 }
 
-bool TangoDevice::matches_key(const std::string &key) const { return iequals(key, this->key_); }
+bool TangoDevice::matches_key(const std::string &key) const { return !this->key_.empty() && iequals(key, this->key_); }
 
 bool TangoDevice::read_names_(CdrReader &in, std::vector<std::string> &names, bool &all) {
   // Tango::DevVarStringArray
@@ -1262,6 +1309,10 @@ TangoDevice::OpResult TangoDevice::op_command_inout_(OpContext &ctx, int version
   CdrWriter &w = *ctx.out;
   if (cmd->out_type == DEV_VOID) {
     w.write_ulong(TK_NULL);
+    return OpResult::OK;
+  }
+  if (cmd->out_type == DEVVAR_STRING_ARRAY) {
+    write_any_string_array(w, out.strings);
     return OpResult::OK;
   }
   TangoValue converted;
@@ -1691,7 +1742,8 @@ void TangoDevice::handle_locate(const GiopRequest &req, std::vector<uint8_t> &tx
   tx.insert(tx.end(), rb.bytes().begin(), rb.bytes().end());
 }
 
-std::string TangoDevice::build_ior(const std::string &host, uint16_t port) const {
+std::string TangoDevice::build_ior_for(const std::string &name, const std::string &host, uint16_t port) {
+  const std::string key = to_lower(name);
   // The stringified IOR is the hex form of an encapsulated IOP::IOR:
   // IOR { string type_id; sequence<TaggedProfile { ulong tag; sequence<octet> profile_data; }> profiles; }
   CdrWriter w;
@@ -1706,7 +1758,7 @@ std::string TangoDevice::build_ior(const std::string &host, uint16_t port) const
   w.write_octet(2);
   w.write_string(host);
   w.write_ushort(port);
-  w.write_octet_seq(this->key_.data(), this->key_.size());
+  w.write_octet_seq(key.data(), key.size());
   w.write_ulong(1);  // One component.
   w.write_ulong(IOP_TAG_CODE_SETS);
   auto codesets = w.begin_encapsulation();
@@ -1833,7 +1885,15 @@ bool GiopConnection::process_(const GiopHeader &h, const uint8_t *msg, size_t le
         giop_write_header_only(tx, h.minor, GIOP_MESSAGE_ERROR);
         return false;
       }
-      this->device_->handle_locate(req, tx);
+      TangoDevice *device = this->route_(req);
+      if (device == nullptr) {
+        GiopReplyBuilder rb;
+        rb.begin_locate(req.minor, req.request_id, LOCATE_UNKNOWN_OBJECT);
+        rb.finish();
+        tx.insert(tx.end(), rb.bytes().begin(), rb.bytes().end());
+      } else {
+        device->handle_locate(req, tx);
+      }
       return true;
     }
     case GIOP_CANCEL_REQUEST: {
@@ -1862,8 +1922,29 @@ bool GiopConnection::process_request_(const GiopHeader &h, const uint8_t *msg, s
     giop_write_header_only(tx, h.minor, GIOP_MESSAGE_ERROR);
     return false;
   }
-  this->device_->handle_request(req, this->peer_, tx);
+  TangoDevice *device = this->route_(req);
+  if (device == nullptr) {
+    if (req.response_expected) {
+      GiopReplyBuilder rb;
+      rb.system_exception(req.minor, req.request_id, sysex::OBJECT_NOT_EXIST, 0, COMPLETED_NO);
+      tx.insert(tx.end(), rb.bytes().begin(), rb.bytes().end());
+    }
+    return true;
+  }
+  device->handle_request(req, this->peer_, tx);
   return true;
+}
+
+TangoDevice *GiopConnection::route_(const GiopRequest &req) const {
+  if (this->devices_->empty())
+    return nullptr;
+  if (req.key_resolved) {
+    for (TangoDevice *d : *this->devices_) {
+      if (d->matches_key(req.object_key))
+        return d;
+    }
+  }
+  return this->devices_->front();
 }
 
 }  // namespace esphome::tango
